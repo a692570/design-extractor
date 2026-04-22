@@ -23,6 +23,20 @@ async function sendProgress(pct, msg) {
 
 async function handleExtraction(tabId, tabUrl) {
   try {
+    await sendProgress(3, 'Triggering lazy-loaded sections...');
+
+    // Force-trigger IntersectionObserver-based lazy rendering (Next.js, Astro, React sites)
+    // by scrolling to the bottom and back before extracting sections. Without this,
+    // below-the-fold sections are captured as empty <div></div> placeholders.
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: triggerLazyLoad,
+      });
+    } catch (e) {
+      console.warn('[Design Extractor] Lazy-load trigger failed (non-fatal):', e);
+    }
+
     await sendProgress(5, 'Injecting extraction script...');
 
     const results = await chrome.scripting.executeScript({
@@ -91,6 +105,50 @@ async function handleExtraction(tabId, tabUrl) {
       console.warn('[Design Extractor] Asset extraction failed (non-fatal):', e);
     }
 
+    await sendProgress(58, 'Fetching images (base64 embed)...');
+
+    try {
+      const imgUrlResults = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: runImageUrlScript,
+      });
+      if (imgUrlResults && imgUrlResults[0] && imgUrlResults[0].result) {
+        const { topImages, urlMap } = imgUrlResults[0].result;
+        // Run the fetch INSIDE the page context — images are already loaded there
+        // (HTTP cache) and the page's origin is less CORS-restricted than ours
+        const embedResults = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: pageEmbedImages,
+          args: [topImages],
+        });
+        assets.embeddedImages = embedResults?.[0]?.result || [];
+        assets.imageMap = urlMap || [];
+      }
+    } catch (e) {
+      console.warn('[Design Extractor] Image embed failed (non-fatal):', e);
+    }
+
+    await sendProgress(62, 'Fetching fonts (base64 embed)...');
+
+    try {
+      const fontUrlResults = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: runFontUrlScript,
+      });
+      if (fontUrlResults && fontUrlResults[0] && fontUrlResults[0].result) {
+        const fontUrls = fontUrlResults[0].result;
+        // Same treatment — fetch fonts from the page context where they already loaded
+        const embedResults = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: pageEmbedFonts,
+          args: [fontUrls],
+        });
+        assets.embeddedFonts = embedResults?.[0]?.result || [];
+      }
+    } catch (e) {
+      console.warn('[Design Extractor] Font embed failed (non-fatal):', e);
+    }
+
     await sendProgress(65, 'Capturing component structure...');
 
     let structureComponents = {};
@@ -130,6 +188,7 @@ async function handleExtraction(tabId, tabUrl) {
       brandColors,
       warnings,
       assets,
+      roleColors,
     };
 
     const markdown = generateDesignMd(enrichedData);
@@ -149,6 +208,7 @@ async function handleExtraction(tabId, tabUrl) {
       components: structureComponents,
       rules: cssRules,
       keyframes: normalized.keyframes || {},
+      framework: normalized.framework?.primary || '',
     };
     const stylesMarkdown = generateStylesMd(stylesData);
 
@@ -655,12 +715,21 @@ function runAssetScript() {
   document.querySelectorAll('svg').forEach(el => {
     const r = el.getBoundingClientRect();
     if (r.width < 8 || r.height < 8) return;
-    const html = el.outerHTML;
-    const hash = html.length.toString(36) + html.slice(0, 40).replace(/\s+/g, '').length.toString(36);
-    if (seen.has('svg:' + hash)) return;
-    seen.add('svg:' + hash);
+    const raw = el.outerHTML;
+    if (raw.length > 3000) return; // skip large decorative SVGs
+    // Clean SVG: remove class, id, event handlers for a portable snippet
+    let cleaned = raw
+      .replace(/\s+class="[^"]*"/g, '')
+      .replace(/\s+id="[^"]*"/g, '')
+      .replace(/\s+on\w+="[^"]*"/g, '')
+      .replace(/\s+style="[^"]*"/g, '');
+    // Deduplicate by cleaned content (same shape = same icon)
+    const contentKey = cleaned.replace(/\s+/g, '');
+    const hash = 'svg:' + contentKey.length.toString(36) + contentKey.slice(0, 60);
+    if (seen.has(hash)) return;
+    seen.add(hash);
     const isIcon = r.width <= 48 && r.height <= 48;
-    const entry = { html: html.length > 2000 ? html.slice(0, 2000) + '...' : html, width: Math.round(r.width), height: Math.round(r.height), viewBox: el.getAttribute('viewBox') || '', isIcon };
+    const entry = { html: cleaned, width: Math.round(r.width), height: Math.round(r.height), viewBox: el.getAttribute('viewBox') || '', isIcon };
     svgs.push(entry);
     if (isIcon) icons.push(entry);
   });
@@ -683,6 +752,268 @@ function runAssetScript() {
   });
 
   return { images: images.slice(0, 50), svgs: svgs.slice(0, 30), icons: icons.slice(0, 30), logo: logoCandidates[0] || null };
+}
+
+// ─── IMAGE URL COLLECTION SCRIPT (page context) ──────────────────────────────
+// Returns resolved absolute URLs for up to 8 visible images (no fetching here —
+// fetch happens in the service worker context where CORS rules differ).
+function runImageUrlScript() {
+  'use strict';
+
+  function resolveNextImageUrl(src) {
+    // Next.js proxy: /_next/image?url=%2Fimages%2Ffoo.png&w=1080&q=75
+    // Extract the encoded `url` parameter and use that instead.
+    try {
+      const u = new URL(src, location.href);
+      if (u.pathname === '/_next/image') {
+        const inner = u.searchParams.get('url');
+        if (inner) return new URL(inner, location.href).href;
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function absUrl(src) {
+    try { return new URL(src, location.href).href; } catch (_e) { return src; }
+  }
+
+  function resolveImgSrc(img) {
+    const raw = img.currentSrc || img.src || '';
+    if (!raw || raw.startsWith('data:')) return null;
+    return resolveNextImageUrl(raw) || absUrl(raw);
+  }
+
+  const seenTop = new Set();
+  const topImages = [];
+
+  // Priority: hero, nav, main, footer
+  const ZONE_SELECTORS = [
+    '[class*="hero"] img, [id*="hero"] img, section:first-of-type img',
+    'header img, nav img',
+    'main img',
+    'footer img',
+    'img',
+  ];
+
+  for (const selector of ZONE_SELECTORS) {
+    if (topImages.length >= 8) break;
+    for (const img of document.querySelectorAll(selector)) {
+      if (topImages.length >= 8) break;
+      const resolved = resolveImgSrc(img);
+      if (!resolved || seenTop.has(resolved)) continue;
+      seenTop.add(resolved);
+
+      const r = img.getBoundingClientRect();
+      topImages.push({
+        url: resolved,
+        originalUrl: absUrl(img.currentSrc || img.src || ''),
+        alt: img.alt || '',
+        width: img.naturalWidth || Math.round(r.width),
+        height: img.naturalHeight || Math.round(r.height),
+        visible: r.width > 0 && r.height > 0,
+      });
+    }
+  }
+
+  // ── URL Map: resolve every image on the page, dedup by URL, cap at 50 ──
+  const seenMap = new Set();
+  const urlMap = [];
+
+  for (const img of document.querySelectorAll('img')) {
+    if (urlMap.length >= 50) break;
+    const resolved = resolveImgSrc(img);
+    if (!resolved) continue;
+    // Skip if still a Next.js proxy (shouldn't happen after resolve, but defensive)
+    if (resolved.includes('/_next/image')) continue;
+    if (seenMap.has(resolved)) continue;
+    seenMap.add(resolved);
+
+    const r = img.getBoundingClientRect();
+    urlMap.push({
+      alt: img.alt || '',
+      url: resolved,
+      width: img.naturalWidth || Math.round(r.width),
+      height: img.naturalHeight || Math.round(r.height),
+    });
+  }
+
+  return { topImages, urlMap };
+}
+
+// ─── FONT URL COLLECTION SCRIPT (page context) ───────────────────────────────
+// Walks @font-face rules, returns font file URLs for faces the page actually uses.
+function runFontUrlScript() {
+  'use strict';
+
+  // Collect font families actually applied to visible text elements
+  const usedFamilies = new Set();
+  const TEXT_SELECTORS = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'body', 'nav', 'a', 'button', 'span'];
+  for (const sel of TEXT_SELECTORS) {
+    for (const el of document.querySelectorAll(sel)) {
+      try {
+        const ff = getComputedStyle(el).fontFamily;
+        for (const part of ff.split(',')) {
+          usedFamilies.add(part.trim().replace(/['"]/g, '').toLowerCase());
+        }
+      } catch (_e) {}
+    }
+  }
+
+  const results = [];
+  const seenUrl = new Set();
+
+  for (const sheet of document.styleSheets) {
+    let rules;
+    try { rules = sheet.cssRules; } catch (_e) { continue; }
+    if (!rules) continue;
+
+    for (const rule of rules) {
+      if (rule.type !== CSSRule.FONT_FACE_RULE) continue;
+
+      const family = (rule.style.getPropertyValue('font-family') || '').replace(/['"]/g, '').trim();
+      const weight = rule.style.getPropertyValue('font-weight') || '400';
+      const style = rule.style.getPropertyValue('font-style') || 'normal';
+
+      // Only include fonts the page actually uses
+      const familyLower = family.toLowerCase();
+      const isUsed = [...usedFamilies].some(f => f === familyLower || familyLower.startsWith(f) || f.startsWith(familyLower));
+      if (!isUsed) continue;
+
+      // Skip browser-synthesized fallback fonts (Next.js metric fallbacks)
+      if (/Fallback/i.test(family)) continue;
+
+      const srcText = rule.style.getPropertyValue('src') || '';
+      // Extract url(...) values — prefer woff2, then woff, then ttf
+      const urlMatches = [];
+      const urlRe = /url\(['"]?([^'")\s]+)['"]?\)\s*format\(['"]?([^'")\s]+)['"]?\)/gi;
+      let m;
+      while ((m = urlRe.exec(srcText)) !== null) {
+        urlMatches.push({ url: m[1], format: m[2].toLowerCase() });
+      }
+      // Also catch url() without format()
+      const urlOnlyRe = /url\(['"]?([^'")\s]+)['"]?\)/gi;
+      while ((m = urlOnlyRe.exec(srcText)) !== null) {
+        if (!urlMatches.some(x => x.url === m[1])) {
+          urlMatches.push({ url: m[1], format: '' });
+        }
+      }
+
+      // Pick best format: woff2 > woff > ttf
+      const FORMAT_RANK = { woff2: 0, woff: 1, ttf: 2, truetype: 2, opentype: 3 };
+      urlMatches.sort((a, b) => (FORMAT_RANK[a.format] ?? 99) - (FORMAT_RANK[b.format] ?? 99));
+
+      const best = urlMatches[0];
+      if (!best) continue;
+
+      let absUrl;
+      try { absUrl = new URL(best.url, location.href).href; } catch (_e) { continue; }
+      if (seenUrl.has(absUrl)) continue;
+      seenUrl.add(absUrl);
+
+      results.push({ family, weight, style, url: absUrl, format: best.format || 'woff2' });
+    }
+  }
+
+  return results;
+}
+
+// ─── SERVICE WORKER: FETCH + BASE64 HELPERS ──────────────────────────────────
+
+async function blobToBase64(blob) {
+  const arrayBuffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(arrayBuffer);
+  // Process in 8KB chunks to avoid stack overflow on large files
+  const CHUNK = 8192;
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+async function embedImages(imgUrls) {
+  if (!Array.isArray(imgUrls) || imgUrls.length === 0) return [];
+
+  const MAX_TOTAL_BYTES = 100 * 1024; // 100 KB base64 cap
+  let totalBytes = 0;
+  const results = [];
+
+  for (const item of imgUrls.slice(0, 8)) {
+    const entry = {
+      url: item.url,
+      originalUrl: item.originalUrl,
+      alt: item.alt,
+      width: item.width,
+      height: item.height,
+      embedded: false,
+      dataUri: null,
+    };
+
+    if (totalBytes < MAX_TOTAL_BYTES) {
+      try {
+        const resp = await fetch(item.url, { signal: AbortSignal.timeout(5000) });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const mimeType = blob.type || 'image/png';
+          const b64 = await blobToBase64(blob);
+          const candidate = `data:${mimeType};base64,${b64}`;
+          if (totalBytes + b64.length <= MAX_TOTAL_BYTES) {
+            entry.dataUri = candidate;
+            entry.embedded = true;
+            totalBytes += b64.length;
+          }
+        }
+      } catch (_e) {
+        // CORS or network failure — fall through to URL-only
+      }
+    }
+
+    results.push(entry);
+  }
+
+  return results;
+}
+
+async function embedFonts(fontUrls) {
+  if (!Array.isArray(fontUrls) || fontUrls.length === 0) return [];
+
+  const MAX_TOTAL_BYTES = 400 * 1024; // 400 KB base64 cap
+  let totalBytes = 0;
+  const results = [];
+
+  for (const item of fontUrls) {
+    const entry = {
+      family: item.family,
+      weight: item.weight,
+      style: item.style,
+      url: item.url,
+      format: item.format,
+      embedded: false,
+      dataUri: null,
+    };
+
+    if (totalBytes < MAX_TOTAL_BYTES) {
+      try {
+        const resp = await fetch(item.url, { signal: AbortSignal.timeout(8000) });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const mimeType = item.format === 'woff2' ? 'font/woff2' : item.format === 'woff' ? 'font/woff' : 'font/truetype';
+          const b64 = await blobToBase64(blob);
+          if (totalBytes + b64.length <= MAX_TOTAL_BYTES) {
+            entry.dataUri = `data:${mimeType};base64,${b64}`;
+            entry.embedded = true;
+            totalBytes += b64.length;
+          }
+        }
+      } catch (_e) {
+        // CORS or network failure — fall through to URL-only
+      }
+    }
+
+    results.push(entry);
+  }
+
+  return results;
 }
 
 function normalizeData(data) {
@@ -828,7 +1159,8 @@ function runStructureScript() {
     for (const attr of el.attributes) {
       const name = attr.name;
       if (KEEP_ATTRS.has(name)) {
-        const v = name === 'class' ? attr.value.split(/\s+/).slice(0, 6).join(' ') : attr.value;
+        // Keep all class tokens verbatim — cutting at 6 strips Tailwind arbitrary breakpoints like min-[391px]:pt-[85px]
+        const v = attr.value;
         attrs.push(`${name}="${escapeAttr(v)}"`);
       } else if (URL_ATTRS.has(name)) {
         // Keep same-origin path, strip full URLs (privacy + noise)
@@ -870,7 +1202,31 @@ function runStructureScript() {
 
   function findHero() {
     const h1 = document.querySelector('h1');
-    if (h1) { let el = h1.parentElement; while (el && el !== document.body) { const tag = el.tagName.toLowerCase(); if (tag === 'section' || tag === 'main' || el.getAttribute('role') === 'main') return el; if (tag === 'div' && el.children.length >= 2) return el; el = el.parentElement; } return h1.parentElement; }
+    if (h1) {
+      // Walk up from h1 looking for a semantic section boundary.
+      // Stop if we reach main/body — don't grab the whole page as hero.
+      let el = h1.parentElement;
+      while (el && el !== document.body) {
+        const tag = el.tagName.toLowerCase();
+        // Hard semantic boundary
+        if (tag === 'section' || tag === 'article') return el;
+        // main itself is NOT the hero — it's the container we walk
+        if (tag === 'main' || el.getAttribute('role') === 'main') return h1.parentElement;
+        // A div that is a direct child of main or body with multiple kids is a candidate,
+        // but only if its bounding height is ≤ 120% of viewport (not the full page).
+        if (tag === 'div' && el.children.length >= 2) {
+          const parent = el.parentElement;
+          const pTag = parent ? parent.tagName.toLowerCase() : '';
+          if (pTag === 'main' || pTag === 'body' || parent === document.body) {
+            const rect = el.getBoundingClientRect();
+            if (rect.height < window.innerHeight * 2.5) return el;
+            // Too tall — keep walking up to find a smaller candidate
+          }
+        }
+        el = el.parentElement;
+      }
+      return h1.parentElement;
+    }
     return document.querySelector('main > *:first-child') || document.querySelector('section') || null;
   }
 
@@ -999,7 +1355,11 @@ function runStructureScript() {
 
     for (const child of el.children) {
       if (child === nav || child === footer || child === hero) continue;
-      if (hero && (child.contains(hero) || hero.contains(child))) continue;
+      // Only skip exact ancestor/descendant containment, not siblings
+      if (hero && child.contains(hero)) continue;
+      // If hero contains child, only skip if child IS the hero's first direct child
+      // (avoids excluding all sections on sites where hero is the whole page)
+      if (hero && hero.contains(child) && hero === child.parentElement && child === hero.children[0]) continue;
 
       const cs = window.getComputedStyle(child);
       if (cs.display === 'none' || cs.visibility === 'hidden') continue;
@@ -1041,7 +1401,40 @@ function runStructureScript() {
     return sections;
   }
 
+  // ─── PAGE LAYOUT WRAPPER ────────────────────────────────────────────────────
+  // Capture the <main> (or body fallback) wrapper and the most common
+  // inner container pattern so AI clones know how to anchor sections.
+  function detectContainerPattern(root) {
+    const patterns = new Map();
+    root.querySelectorAll('*').forEach(el => {
+      const cls = el.className;
+      if (typeof cls !== 'string') return;
+      if (/\b(max-w-\w|container|mx-auto)\b/.test(cls) && /\bpx-\w/.test(cls)) {
+        const key = cls.split(/\s+/).filter(c => /max-w|mx-auto|px-|container/.test(c)).join(' ');
+        if (key) patterns.set(key, (patterns.get(key) || 0) + 1);
+      }
+    });
+    return [...patterns.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([pattern, count]) => ({ pattern, count }));
+  }
+
+  function captureWrapper() {
+    const mainEl = document.querySelector('main') || document.querySelector('[role="main"]') || document.body;
+    const innerWrapperClass = (mainEl.children[0] && mainEl.children[0].className) || '';
+    const commonContainerClasses = detectContainerPattern(mainEl);
+    return {
+      tag: mainEl.tagName.toLowerCase(),
+      className: typeof mainEl.className === 'string' ? mainEl.className : '',
+      id: mainEl.id || '',
+      innerWrapperClass,
+      commonContainerClasses,
+    };
+  }
+
   const result = {};
+  result.wrapper = captureWrapper();
   const nav = findNav(); if (nav) { const html = captureElement(nav); if (html) result.nav = html; }
   const hero = findHero(); if (hero) { const html = captureElement(hero); if (html) result.hero = html; }
   const card = findCard(); if (card) { const html = captureElement(card); if (html) result.card = html; }
@@ -1111,4 +1504,178 @@ function runStylesScript(structureComponents) {
     result[cls] = `.${cls} {\n${block}\n}`;
   }
   return result;
+}
+
+// Runs in page context. Scrolls the page to force IntersectionObserver-based lazy rendering
+// (Next.js, React, Astro sites commonly defer below-the-fold sections until they enter viewport).
+// Scrolls to bottom in ~200px steps waiting for each to render, then scrolls back to top.
+// Returns when done so section extraction sees the fully-rendered DOM.
+async function triggerLazyLoad() {
+  const originalScroll = window.scrollY;
+  const totalHeight = document.documentElement.scrollHeight;
+  const viewport = window.innerHeight;
+  const step = Math.floor(viewport * 0.8);
+
+  // Scroll down in steps, giving each viewport a frame to render
+  for (let y = 0; y < totalHeight; y += step) {
+    window.scrollTo({ top: y, behavior: 'instant' });
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 60)));
+  }
+
+  // Final scroll to absolute bottom in case pages grew during scrolling
+  window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
+  await new Promise(r => setTimeout(r, 200));
+
+  // Scroll back to the original position
+  window.scrollTo({ top: originalScroll, behavior: 'instant' });
+  await new Promise(r => setTimeout(r, 100));
+
+  return true;
+}
+
+// Runs in page context. Fetches images from the page's origin — less CORS-restricted
+// than the extension origin. If fetch fails, falls back to drawing the already-loaded
+// <img> element onto a canvas and reading the data-URL (works for cached images).
+// Silent by design — failures are caught individually and returned as URL-only entries.
+async function pageEmbedImages(imgUrls) {
+  if (!Array.isArray(imgUrls) || imgUrls.length === 0) return [];
+
+  const MAX_TOTAL_BYTES = 100 * 1024;
+  let totalBytes = 0;
+  const results = [];
+
+  const blobToBase64 = (blob) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result;
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : '');
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+
+  const canvasFallback = (url) => new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        const dataUrl = canvas.toDataURL('image/webp', 0.8);
+        resolve(dataUrl);
+      } catch (_e) {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+
+  for (const item of imgUrls.slice(0, 8)) {
+    const entry = {
+      url: item.url,
+      originalUrl: item.originalUrl,
+      alt: item.alt,
+      width: item.width,
+      height: item.height,
+      embedded: false,
+      dataUri: null,
+    };
+
+    if (totalBytes < MAX_TOTAL_BYTES) {
+      try {
+        const resp = await fetch(item.url, { signal: AbortSignal.timeout(5000) });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const b64 = await blobToBase64(blob);
+          const candidate = `data:${blob.type || 'image/png'};base64,${b64}`;
+          if (totalBytes + b64.length <= MAX_TOTAL_BYTES) {
+            entry.dataUri = candidate;
+            entry.embedded = true;
+            totalBytes += b64.length;
+          }
+        }
+      } catch (_e) {
+        // Try canvas fallback for CORS-blocked images
+        try {
+          const dataUrl = await canvasFallback(item.url);
+          if (dataUrl && dataUrl.startsWith('data:')) {
+            const b64 = dataUrl.split(',')[1] || '';
+            if (totalBytes + b64.length <= MAX_TOTAL_BYTES) {
+              entry.dataUri = dataUrl;
+              entry.embedded = true;
+              totalBytes += b64.length;
+            }
+          }
+        } catch (_e2) {
+          // Fall through to URL-only entry
+        }
+      }
+    }
+
+    results.push(entry);
+  }
+
+  return results;
+}
+
+// Runs in page context. Fetches fonts using the page's credentials — fonts are
+// usually same-origin with the page (or served with Access-Control-Allow-Origin),
+// so this succeeds where the extension-origin fetch would fail.
+async function pageEmbedFonts(fontUrls) {
+  if (!Array.isArray(fontUrls) || fontUrls.length === 0) return [];
+
+  const MAX_TOTAL_BYTES = 400 * 1024;
+  let totalBytes = 0;
+  const results = [];
+
+  const blobToBase64 = (blob) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result;
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : '');
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+
+  for (const item of fontUrls) {
+    const entry = {
+      family: item.family,
+      weight: item.weight,
+      style: item.style,
+      url: item.url,
+      format: item.format || 'woff2',
+      embedded: false,
+      dataUri: null,
+    };
+
+    if (totalBytes < MAX_TOTAL_BYTES) {
+      try {
+        const resp = await fetch(item.url, { signal: AbortSignal.timeout(8000) });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const b64 = await blobToBase64(blob);
+          const mime = entry.format === 'woff2' ? 'font/woff2' : entry.format === 'woff' ? 'font/woff' : 'font/ttf';
+          const candidate = `data:${mime};base64,${b64}`;
+          if (totalBytes + b64.length <= MAX_TOTAL_BYTES) {
+            entry.dataUri = candidate;
+            entry.embedded = true;
+            totalBytes += b64.length;
+          }
+        }
+      } catch (_e) {
+        // URL-only fallback
+      }
+    }
+
+    results.push(entry);
+  }
+
+  return results;
 }
