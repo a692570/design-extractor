@@ -78,6 +78,26 @@ console.log('  brandColor:', result2.brandColor);
 assert(result2.brandColor !== null, 'still produces *some* brand color');
 assert(!result2.brandCandidates.some(c => c.source.startsWith('dom:')), 'no dom:* sources when input empty');
 
+// ─── test: semantic tokens rank real hues on the page root first ──────────────
+console.log('\ndetectBrandColors (many semantic tokens, near-white declared first):');
+const themeVars = {
+  '--background-primary': { value: '#FAF9F5' },
+  '--plan-accent': { value: '#21B3FF' },
+  '--theme-background-primary': { value: '#FAF9F5', onRoot: true },
+  '--theme-foreground-primary': { value: '#141413', onRoot: true },
+  '--button-primary-hover': { value: '#C6613F', onRoot: true },
+  '--color-clay-primary': { value: '#D97757', onRoot: true },
+};
+const result3 = detectBrandColors(themeVars, {}, '', '', []);
+assert(result3.brandColor === '#D97757', `brand color = #D97757 (got ${result3.brandColor})`);
+
+const monoVars = {
+  '--promo-accent': { value: '#21B3FF' },
+  '--color-primary': { value: '#000000', onRoot: true },
+};
+const result4 = detectBrandColors(monoVars, {}, '', '', []);
+assert(result4.brandColor === '#000000', `monochrome brand stays #000000 (got ${result4.brandColor})`);
+
 // ─── summary ──────────────────────────────────────────────────────────────────
 console.log('');
 if (failures === 0) {

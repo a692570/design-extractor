@@ -254,10 +254,11 @@ function runContentScript() {
 
   function extractCSSVars() {
     const vars = new Map();
+    const rootDeclared = new Set();
 
     for (const sheet of document.styleSheets) {
       try {
-        walkRules(sheet.cssRules, vars, sheet.href || 'inline');
+        walkRules(sheet.cssRules, vars, sheet.href || 'inline', rootDeclared);
       } catch (_e) {}
     }
 
@@ -267,9 +268,10 @@ function runContentScript() {
       if (prop.startsWith('--')) {
         const rawVal = rootComputed.getPropertyValue(prop).trim();
         if (!vars.has(prop)) {
-          vars.set(prop, { value: rawVal, rawValue: rawVal, source: ':root computed' });
+          vars.set(prop, { value: rawVal, rawValue: rawVal, source: ':root computed', onRoot: true });
         } else {
           vars.get(prop).resolvedValue = rawVal;
+          vars.get(prop).onRoot = true;
         }
       }
     }
@@ -277,12 +279,13 @@ function runContentScript() {
     const bodyComputed = getComputedStyle(document.body);
     for (let i = 0; i < bodyComputed.length; i++) {
       const prop = bodyComputed[i];
-      if (prop.startsWith('--') && !vars.has(prop)) {
-        vars.set(prop, {
-          value: bodyComputed.getPropertyValue(prop).trim(),
-          rawValue: bodyComputed.getPropertyValue(prop).trim(),
-          source: 'body computed'
-        });
+      if (!prop.startsWith('--')) continue;
+      const rawVal = bodyComputed.getPropertyValue(prop).trim();
+      if (!vars.has(prop)) {
+        vars.set(prop, { value: rawVal, rawValue: rawVal, source: 'body computed', onRoot: true });
+      } else if (!vars.get(prop).onRoot) {
+        vars.get(prop).resolvedValue = rawVal;
+        vars.get(prop).onRoot = true;
       }
     }
 
@@ -300,24 +303,33 @@ function runContentScript() {
     return Object.fromEntries(vars);
   }
 
-  function walkRules(ruleList, vars, source) {
+  // Plain style rules have a cssRules list too (CSS nesting), so read a rule's
+  // own declarations before recursing. Type 0 with a style is CSSNestedDeclarations.
+  function hasDeclarations(rule) {
+    return !!rule.style && (rule.type === CSSRule.STYLE_RULE || rule.type === 0);
+  }
+
+  function matchesRoot(sel) {
+    try { return document.documentElement.matches(sel) || document.body.matches(sel); } catch (_e) { return false; }
+  }
+
+  function walkRules(ruleList, vars, source, rootDeclared) {
     if (!ruleList) return;
     for (const rule of ruleList) {
-      if (rule.cssRules) {
-        walkRules(rule.cssRules, vars, source);
-        continue;
-      }
-      if (rule.type !== CSSRule.STYLE_RULE) continue;
-      const sel = rule.selectorText || '';
-      for (let i = 0; i < rule.style.length; i++) {
-        const prop = rule.style[i];
-        if (prop.startsWith('--')) {
+      if (hasDeclarations(rule)) {
+        const sel = rule.selectorText || '';
+        const onRoot = matchesRoot(sel);
+        for (let i = 0; i < rule.style.length; i++) {
+          const prop = rule.style[i];
+          if (!prop.startsWith('--')) continue;
+          // A :root declaration wins over a scoped override such as [data-theme=dark]
+          if (vars.has(prop) && (!onRoot || rootDeclared.has(prop))) continue;
+          if (onRoot) rootDeclared.add(prop);
           const rawVal = rule.style.getPropertyValue(prop).trim();
-          if (!vars.has(prop)) {
-            vars.set(prop, { value: rawVal, rawValue: rawVal, source: `${source.slice(-60)}::${sel.slice(0, 40)}` });
-          }
+          vars.set(prop, { value: rawVal, rawValue: rawVal, source: `${source.slice(-60)}::${sel.slice(0, 40)}` });
         }
       }
+      if (rule.cssRules) walkRules(rule.cssRules, vars, source, rootDeclared);
     }
   }
 
@@ -383,10 +395,9 @@ function runContentScript() {
   function walkRulesForValues(ruleList, acc) {
     if (!ruleList) return;
     for (const rule of ruleList) {
-      if (rule.cssRules) { walkRulesForValues(rule.cssRules, acc); continue; }
-      if (rule.type !== CSSRule.STYLE_RULE) continue;
+      if (rule.cssRules) walkRulesForValues(rule.cssRules, acc);
+      if (!hasDeclarations(rule)) continue;
       const s = rule.style;
-      if (!s) continue;
 
       const ff = s.getPropertyValue('font-family').trim();
       if (ff && !ff.startsWith('var(')) acc.fonts.add(ff);
