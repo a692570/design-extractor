@@ -968,7 +968,7 @@ function runFontUrlScript() {
       if (!best) continue;
 
       let absUrl;
-      try { absUrl = new URL(best.url, location.href).href; } catch (_e) { continue; }
+      try { absUrl = new URL(best.url, sheet.href || location.href).href; } catch (_e) { continue; }
       if (seenUrl.has(absUrl)) continue;
       seenUrl.add(absUrl);
 
@@ -1588,11 +1588,12 @@ function runStylesScript(structureComponents, includeContent) {
 async function triggerLazyLoad() {
   const originalScroll = window.scrollY;
   const totalHeight = document.documentElement.scrollHeight;
+  const deadline = Date.now() + 8000; // very tall pages must not use up the popup's 30 second limit
   const viewport = window.innerHeight;
   const step = Math.floor(viewport * 0.8);
 
   // Scroll down in steps, giving each viewport a frame to render
-  for (let y = 0; y < totalHeight; y += step) {
+  for (let y = 0; y < totalHeight && Date.now() < deadline; y += step) {
     window.scrollTo({ top: y, behavior: 'instant' });
     await new Promise(r => requestAnimationFrame(() => setTimeout(r, 60)));
   }
@@ -1616,6 +1617,8 @@ async function pageEmbedImages(imgUrls) {
   if (!Array.isArray(imgUrls) || imgUrls.length === 0) return [];
 
   const MAX_TOTAL_BYTES = 100 * 1024;
+  const deadline = Date.now() + 6000; // for all images together, so one that hangs cannot fail the run
+  const timeLeft = () => Math.max(0, deadline - Date.now());
   let totalBytes = 0;
   const results = [];
 
@@ -1647,6 +1650,7 @@ async function pageEmbedImages(imgUrls) {
       }
     };
     img.onerror = () => resolve(null);
+    setTimeout(() => resolve(null), timeLeft());
     img.src = url;
   });
 
@@ -1661,9 +1665,9 @@ async function pageEmbedImages(imgUrls) {
       dataUri: null,
     };
 
-    if (totalBytes < MAX_TOTAL_BYTES) {
+    if (totalBytes < MAX_TOTAL_BYTES && timeLeft() > 0) {
       try {
-        const resp = await fetch(item.url, { signal: AbortSignal.timeout(5000) });
+        const resp = await fetch(item.url, { signal: AbortSignal.timeout(Math.min(3000, timeLeft())) });
         if (resp.ok) {
           const blob = await resp.blob();
           const b64 = await blobToBase64(blob);
@@ -1705,6 +1709,8 @@ async function pageEmbedFonts(fontUrls) {
   if (!Array.isArray(fontUrls) || fontUrls.length === 0) return [];
 
   const MAX_TOTAL_BYTES = 400 * 1024;
+  const deadline = Date.now() + 6000; // for all fonts together
+  const timeLeft = () => Math.max(0, deadline - Date.now());
   let totalBytes = 0;
   const results = [];
 
@@ -1730,9 +1736,9 @@ async function pageEmbedFonts(fontUrls) {
       dataUri: null,
     };
 
-    if (totalBytes < MAX_TOTAL_BYTES) {
+    if (totalBytes < MAX_TOTAL_BYTES && timeLeft() > 0) {
       try {
-        const resp = await fetch(item.url, { signal: AbortSignal.timeout(8000) });
+        const resp = await fetch(item.url, { signal: AbortSignal.timeout(Math.min(5000, timeLeft())) });
         if (resp.ok) {
           const blob = await resp.blob();
           const b64 = await blobToBase64(blob);
