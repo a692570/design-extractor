@@ -73,6 +73,19 @@ Structure:
 ## Keyframe Animations
 ```
 
+## Page content and privacy
+
+By default the markdown and the HTML report describe the design and leave the page's content out:
+
+- Text, alt text, labels and field placeholders become `[TEXT]`, including text inside SVGs
+- Links and image addresses become `[URL]`, and only the site origin is recorded, not the full page address
+- Images on the page are not listed or embedded. Favicons and brand fonts still are
+- Email addresses and long numbers inside element ids and names become `[ID]`
+
+Class names and other ids are kept, because the styles refer to them. Skim the file before sharing it if you ran the extractor on a logged-in page.
+
+To clone a public page with its real copy, tick **Include real page text, links and images** in the popup before extracting. The box is off every time the popup opens.
+
 ## Install
 
 Not on the Web Store yet. Takes 30 seconds to sideload:

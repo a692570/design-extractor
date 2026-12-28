@@ -10,7 +10,7 @@ import { generateHtmlReport } from './lib/generate-html-report.js';
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'EXTRACT') {
-    handleExtraction(message.tabId, message.tabUrl);
+    handleExtraction(message.tabId, message.includeContent === true);
     return false;
   }
 });
@@ -21,7 +21,16 @@ async function sendProgress(pct, msg) {
   } catch (_e) {}
 }
 
-async function handleExtraction(tabId, tabUrl) {
+// Page URLs carry ids and tokens in the path and query, so only the origin is
+// exported unless the user opted in to real content.
+function exportedPageUrl(url, includeContent) {
+  if (includeContent) return url;
+  return /^https?:/.test(url) ? new URL(url).origin : '[URL]';
+}
+
+// includeContent is the popup opt-in. When false, page text, links and images are
+// replaced with [TEXT] and [URL] placeholders inside the page, before anything is returned.
+async function handleExtraction(tabId, includeContent) {
   try {
     await sendProgress(3, 'Triggering lazy-loaded sections...');
 
@@ -56,6 +65,7 @@ async function handleExtraction(tabId, tabUrl) {
     await sendProgress(25, 'Resolving var() chains...');
 
     const normalized = normalizeData(data);
+    normalized.meta.url = exportedPageUrl(normalized.meta.url, includeContent);
 
     const resolvedMap = resolveCssVarsMap(normalized.cssVars);
 
@@ -97,6 +107,7 @@ async function handleExtraction(tabId, tabUrl) {
       const assetResults = await chrome.scripting.executeScript({
         target: { tabId },
         func: runAssetScript,
+        args: [includeContent],
       });
       if (assetResults && assetResults[0] && assetResults[0].result) {
         assets = assetResults[0].result;
@@ -108,7 +119,7 @@ async function handleExtraction(tabId, tabUrl) {
     await sendProgress(58, 'Fetching images (base64 embed)...');
 
     try {
-      const imgUrlResults = await chrome.scripting.executeScript({
+      const imgUrlResults = includeContent && await chrome.scripting.executeScript({
         target: { tabId },
         func: runImageUrlScript,
       });
@@ -156,6 +167,7 @@ async function handleExtraction(tabId, tabUrl) {
       const structureResults = await chrome.scripting.executeScript({
         target: { tabId },
         func: runStructureScript,
+        args: [includeContent],
       });
       if (structureResults && structureResults[0] && structureResults[0].result) {
         structureComponents = structureResults[0].result;
@@ -171,7 +183,7 @@ async function handleExtraction(tabId, tabUrl) {
       const stylesResults = await chrome.scripting.executeScript({
         target: { tabId },
         func: runStylesScript,
-        args: [structureComponents],
+        args: [structureComponents, includeContent],
       });
       if (stylesResults && stylesResults[0] && stylesResults[0].result) {
         cssRules = stylesResults[0].result;
@@ -222,6 +234,7 @@ async function handleExtraction(tabId, tabUrl) {
 
     await chrome.runtime.sendMessage({
       type: 'EXTRACTION_COMPLETE',
+      pageUrl: normalized.meta.url,
       markdown,
       structureMarkdown,
       stylesMarkdown,
@@ -655,9 +668,24 @@ function runContentScript() {
 
   // ─── HTML SNAPSHOT (for brand color analysis) ─────────────────────────────
 
+  // Only scanned for hex colors. Text, scripts and text-like attributes are dropped
+  // first, otherwise "Order #482913" is reported as a color.
   function captureHtmlSnapshot() {
     try {
-      return document.documentElement.outerHTML.slice(0, 500000);
+      const inert = document.implementation.createHTMLDocument('');
+      const root = inert.importNode(document.documentElement, true);
+      root.querySelectorAll('script, noscript').forEach(el => el.remove());
+      root.querySelectorAll('*').forEach(el => {
+        for (const { name, value } of [...el.attributes]) {
+          if (/^(href|xlink:href|src|srcset|action|title|alt|value|placeholder|aria-.*)$/.test(name) ||
+            (name.startsWith('data-') && value.includes('#'))) el.removeAttribute(name);
+        }
+        if (el.localName === 'style') return;
+        for (const node of [...el.childNodes]) {
+          if (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.COMMENT_NODE) node.remove();
+        }
+      });
+      return root.outerHTML.slice(0, 500000);
     } catch (_e) {
       return '';
     }
@@ -695,8 +723,35 @@ function runContentScript() {
 }
 
 // ─── ASSET EXTRACTION SCRIPT ─────────────────────────────────────────────────
-function runAssetScript() {
+function runAssetScript(includeContent) {
   'use strict';
+
+  function withoutQuery(src) {
+    return includeContent || src.startsWith('data:') ? src : src.replace(/[?#].*$/, '');
+  }
+
+  // Portable copy of an inline SVG: no scripts, event handlers, class, id or style.
+  // Built in an inert document and serialized as XML so it also loads as a standalone image.
+  function cleanSvg(el) {
+    const svg = document.implementation.createHTMLDocument('').importNode(el, true);
+    svg.querySelectorAll('script').forEach(s => s.remove());
+    for (const node of [svg, ...svg.querySelectorAll('*')]) {
+      for (const { name, value } of [...node.attributes]) {
+        const isLink = /^(xlink:)?href$/i.test(name);
+        if (/^(class|id|style|on.*)$/i.test(name) || (isLink && /^\s*javascript:/i.test(value))) {
+          node.removeAttribute(name);
+        } else if (!includeContent && (/^(aria-.*|data-.*|title|alt|src)$/i.test(name) || (isLink && !value.startsWith('#')))) {
+          node.removeAttribute(name);
+        }
+      }
+      if (includeContent || node.localName === 'style') continue;
+      for (const child of node.childNodes) {
+        if (child.nodeType === Node.COMMENT_NODE) child.data = '';
+        else if (child.nodeType !== Node.ELEMENT_NODE && child.data && child.data.trim()) child.data = '[TEXT]';
+      }
+    }
+    return new XMLSerializer().serializeToString(svg);
+  }
 
   const images = [];
   const svgs = [];
@@ -728,12 +783,7 @@ function runAssetScript() {
     if (r.width < 8 || r.height < 8) return;
     const raw = el.outerHTML;
     if (raw.length > 3000) return; // skip large decorative SVGs
-    // Clean SVG: remove class, id, event handlers for a portable snippet
-    let cleaned = raw
-      .replace(/\s+class="[^"]*"/g, '')
-      .replace(/\s+id="[^"]*"/g, '')
-      .replace(/\s+on\w+="[^"]*"/g, '')
-      .replace(/\s+style="[^"]*"/g, '');
+    const cleaned = cleanSvg(el);
     // Deduplicate by cleaned content (same shape = same icon)
     const contentKey = cleaned.replace(/\s+/g, '');
     const hash = 'svg:' + contentKey.length.toString(36) + contentKey.slice(0, 60);
@@ -749,7 +799,7 @@ function runAssetScript() {
     const href = el.href;
     if (!href || seen.has(href)) return;
     seen.add(href);
-    icons.push({ src: href, rel: el.rel, sizes: el.getAttribute('sizes') || '', type: el.type || '' });
+    icons.push({ src: withoutQuery(href), rel: el.rel, sizes: el.getAttribute('sizes') || '', type: el.type || '' });
   });
 
   const logoCandidates = [];
@@ -759,7 +809,8 @@ function runAssetScript() {
     const r = img.getBoundingClientRect();
     if (r.width < 20 || r.height < 10 || r.width > 600) return;
     const isSvg = img.tagName === 'SVG';
-    logoCandidates.push({ tag: img.tagName.toLowerCase(), src: isSvg ? '' : (img.currentSrc || img.src || ''), svgHtml: isSvg ? img.outerHTML.slice(0, 3000) : '', width: Math.round(r.width), height: Math.round(r.height), alt: img.alt || '' });
+    const src = isSvg ? '' : (img.currentSrc || img.src || '');
+    logoCandidates.push({ tag: img.tagName.toLowerCase(), src: includeContent ? src : src && '[URL]', svgHtml: isSvg ? cleanSvg(img) : '', width: Math.round(r.width), height: Math.round(r.height), alt: img.alt || '' });
   });
 
   return { images: images.slice(0, 50), svgs: svgs.slice(0, 30), icons: icons.slice(0, 30), logo: logoCandidates[0] || null };
@@ -1137,7 +1188,7 @@ function runRoleColorsScript() {
 }
 
 // ─── STRUCTURE EXTRACTION SCRIPT ─────────────────────────────────────────────
-function runStructureScript() {
+function runStructureScript(includeContent) {
   'use strict';
 
   const MAX_DEPTH = 10;          // bumped from 6 — modern sites nest sections 7-8 deep
@@ -1151,8 +1202,14 @@ function runStructureScript() {
   function captureText(raw) {
     const t = (raw || '').replace(/\s+/g, ' ').trim();
     if (!t) return '';
+    if (!includeContent) return '[TEXT]';
     if (t.length <= MAX_TEXT_LEN) return escapeText(t);
     return escapeText(t.slice(0, MAX_TEXT_LEN)) + '…';
+  }
+
+  // ids and names are kept as structural hooks, minus emails and long numbers (account ids)
+  function captureId(value) {
+    return includeContent ? value : value.replace(/\S*@\S*/g, '[ID]').replace(/\d{5,}/g, '[ID]');
   }
 
   function skeletonize(el, depth) {
@@ -1166,13 +1223,19 @@ function runStructureScript() {
       'aria-haspopup', 'aria-controls', 'aria-current', 'aria-selected', 'aria-hidden',
       'aria-labelledby', 'aria-describedby', 'tabindex', 'for', 'name', 'method', 'alt', 'placeholder']);
     const URL_ATTRS = new Set(['href', 'src', 'action']);
+    const TEXT_ATTRS = new Set(['aria-label', 'alt', 'placeholder']);
+    const ID_ATTRS = new Set(['id', 'for', 'name', 'aria-controls', 'aria-labelledby', 'aria-describedby']);
 
     for (const attr of el.attributes) {
       const name = attr.name;
       if (KEEP_ATTRS.has(name)) {
         // Keep all class tokens verbatim — cutting at 6 strips Tailwind arbitrary breakpoints like min-[391px]:pt-[85px]
-        const v = attr.value;
+        let v = attr.value;
+        if (TEXT_ATTRS.has(name) && !includeContent && v.trim()) v = '[TEXT]';
+        else if (ID_ATTRS.has(name)) v = captureId(v);
         attrs.push(`${name}="${escapeAttr(v)}"`);
+      } else if (URL_ATTRS.has(name) && !includeContent) {
+        attrs.push(`${name}="[URL]"`);
       } else if (URL_ATTRS.has(name)) {
         // Keep same-origin path, strip full URLs (privacy + noise)
         try {
@@ -1320,6 +1383,7 @@ function runStructureScript() {
     const hit = el.querySelector(selector);
     if (!hit) return '';
     const t = (hit.innerText || '').replace(/\s+/g, ' ').trim();
+    if (t && !includeContent) return '[TEXT]';
     return t.length > max ? t.slice(0, max) + '…' : t;
   }
 
@@ -1438,7 +1502,7 @@ function runStructureScript() {
     return {
       tag: mainEl.tagName.toLowerCase(),
       className: typeof mainEl.className === 'string' ? mainEl.className : '',
-      id: mainEl.id || '',
+      id: captureId(mainEl.id || ''),
       innerWrapperClass,
       commonContainerClasses,
     };
@@ -1456,7 +1520,7 @@ function runStructureScript() {
 }
 
 // ─── STYLES EXTRACTION SCRIPT ────────────────────────────────────────────────
-function runStylesScript(structureComponents) {
+function runStylesScript(structureComponents, includeContent) {
   'use strict';
 
   const VISUAL_PROPS = [
@@ -1501,7 +1565,7 @@ function runStylesScript(structureComponents) {
   function getComputedStyleBlock(el) {
     const cs = window.getComputedStyle(el);
     const decls = [];
-    for (const prop of VISUAL_PROPS) { const val = cs.getPropertyValue(prop).trim(); if (!val || SKIP_VALUES.has(val)) continue; decls.push(`  ${prop}: ${val};`); }
+    for (const prop of VISUAL_PROPS) { let val = cs.getPropertyValue(prop).trim(); if (!includeContent) val = val.replace(/url\((?:"[^"]*"|[^)]*)\)/g, 'url("[URL]")'); if (!val || SKIP_VALUES.has(val)) continue; decls.push(`  ${prop}: ${val};`); }
     return decls.join('\n');
   }
 

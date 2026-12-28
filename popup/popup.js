@@ -117,7 +117,7 @@ async function runExtraction() {
     chrome.runtime.onMessage.addListener(handler);
   });
 
-  chrome.runtime.sendMessage({ type: 'EXTRACT', tabId: tab.id, tabUrl: tab.url });
+  chrome.runtime.sendMessage({ type: 'EXTRACT', tabId: tab.id, includeContent: $('include-content').checked });
 
   try {
     const result = await resultPromise;
@@ -126,7 +126,7 @@ async function runExtraction() {
       result.markdown || '',
       result.structureMarkdown || '',
       result.stylesMarkdown || '',
-      tab.url,
+      result.pageUrl,
       siteSlug
     );
     htmlReport = result.htmlReport || '';
